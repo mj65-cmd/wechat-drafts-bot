@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-18T16:03:07+00:00",
+  "updated_at": "2026-12-18T16:14:15+00:00",
   "repos": [
     {
       "full_name": "walidboulanouar/freefall",
@@ -13,6 +13,18 @@
     {
       "full_name": "ACE-Music/ACE-Music-V1-Flash",
       "used_at": "2026-12-18T16:03:07+00:00"
+    },
+    {
+      "full_name": "lymvista/DeskDive",
+      "used_at": "2026-12-18T16:14:15+00:00"
+    },
+    {
+      "full_name": "petergpt/cpp-3d-styles",
+      "used_at": "2026-12-18T16:14:15+00:00"
+    },
+    {
+      "full_name": "SirilLM/siri-llm",
+      "used_at": "2026-12-18T16:14:15+00:00"
     }
   ]
 }
