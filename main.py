@@ -436,17 +436,11 @@ def norm_chat_urls(base):
     return [b + "/v1/chat/completions", b + "/chat/completions"]
 
 
-# 主通道不可用（欠费/余额不足/限流）时自动降级到这个免密钥端点，保证流水线不空转
-FALLBACK_BASE = (os.environ.get("LLM_FALLBACK_BASE") or "https://text.pollinations.ai/openai").strip()
-FALLBACK_MODEL = (os.environ.get("LLM_FALLBACK_MODEL") or "openai-fast").strip()
-
-
 def _providers():
+    """只用 Secrets 里配的那一个通道，不再挂任何免密钥兜底。"""
     out = []
     if LLM_KEY and LLM_BASE and LLM_MODEL:
         out.append((LLM_BASE, LLM_MODEL, LLM_KEY, "主通道"))
-    if FALLBACK_BASE and FALLBACK_MODEL:
-        out.append((FALLBACK_BASE, FALLBACK_MODEL, "", "免密钥兜底"))
     return out
 
 
@@ -488,17 +482,20 @@ def llm_chat(messages, max_tokens=2200):
                 if r.status_code == 404 and attempt == 0:
                     log("%s 404，换下一个地址试" % tag)
                     break
+                if r.status_code == 401:
+                    log("%s 401 密钥无效或已撤销，检查 Secret LLM_API_KEY" % tag)
+                    break
                 if r.status_code == 402:
-                    # 免密钥端点会回 "Free limit reached ... Retry after Ns"，按它给的秒数等
-                    wait = 45
+                    # 有的网关用 402 表示额度用尽，会带 "Retry after Ns"
+                    wait = 30
                     hit = re.search(r"Retry after (\d+)s", r.text or "")
                     if hit:
                         wait = max(5, min(int(hit.group(1)) + 3, 70))
                     if attempt < 2:
-                        log("%s 免费额度限流，等 %ss 再试" % (tag, wait))
+                        log("%s 额度受限，等 %ss 再试" % (tag, wait))
                         time.sleep(wait)
                         continue
-                    log("%s 限流没解除，换下一个通道" % tag)
+                    log("%s 额度没恢复，停止重试" % tag)
                     break
                 if r.status_code in (429, 500, 502, 503, 504):
                     log("%s %s，退避重试" % (tag, r.status_code))
