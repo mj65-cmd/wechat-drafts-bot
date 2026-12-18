@@ -313,6 +313,12 @@ STYLES = [
             "禁止用“最近翻到”“最近看到”“今天给大家”这类开场。"
         ),
         "fallback_opening": "这东西我盯了两天，结论先给：能用，但别指望它替你解决全部问题。",
+        "ending": (
+            "结尾必须单独成段，是一句让读者站队的提问，二选一的方向：问他会不会为了这件事换工具，"
+            "或者让他在评论区打一个词表态（例如“会/不会”“值/不值”）。"
+            "这一句必须是正文最后一句，问号结尾，后面不许再补任何总结、展望、免责。"
+        ),
+        "hook": "你会为了省这几步，把手头顺手的工具换掉吗？评论区打“换”或“不换”。",
     },
     {
         "key": "场景痛点向",
@@ -325,6 +331,11 @@ STYLES = [
             "开头两段内不许出现项目名，项目名放到场景讲完之后再出现。"
         ),
         "fallback_opening": "手上同时开着六个窗口，来回切到第七次的时候，人是真的会烦。",
+        "ending": (
+            "结尾必须回到开头那个场景，然后单独成段甩一句提问：问他日常最想被接手的是哪一步操作。"
+            "这一句必须是正文最后一句，问号结尾，不许再写总结或感慨。"
+        ),
+        "hook": "你平时最想被自动接过去的是哪一步？评论区打两个字就行。",
     },
     {
         "key": "反常识向",
@@ -336,6 +347,12 @@ STYLES = [
             "开头第一句就得是反直觉的断言，直接砸出来，不铺垫、不介绍项目、不解释背景。"
         ),
         "fallback_opening": "这类工具真正难的地方从来不是功能少，是它默认你已经知道该怎么用。",
+        "ending": (
+            "结尾不许总结观点、不许升华。必须单独成段抛一句把这套反常识交回给读者的提问，"
+            "例如问他是不是也被“功能不够多”这个直觉骗过。"
+            "这一句必须是正文最后一句，问号结尾，后面再写任何一句都算不合格。"
+        ),
+        "hook": "你是不是也觉得工具的功能越少越不靠谱？评论区打“是”或“不是”。",
     },
 ]
 
@@ -351,6 +368,7 @@ PROMPT_TMPL = """你在给一个中文公众号写图文草稿，读者是对新
 本篇指定写法：{style_key}
 {angle}
 {opening}
+{ending}
 
 {banned}
 
@@ -363,7 +381,7 @@ PROMPT_TMPL = """你在给一个中文公众号写图文草稿，读者是对新
 6. 不要用“赋能/闭环/抓手/颗粒度/底层逻辑/生态位”这类空词。
 7. 不要写 star 数、不要罗列技术名词清单、不要写作者背景故事。
 8. 不要写“以上就是”“希望能帮到你”这类收尾总结。
-9. 最后一段必须是一个有立场、能引发评论区讨论的具体问题，不要问“你怎么看”。
+9. 正文最后一段必须只放一句提问，能引发评论区讨论或让人打词表态，不要问“你怎么看”，不要写成两句以上。
 10. 语气是“一个人用大白话跟朋友讲他刚发现的东西”，允许短句、允许转折、允许一点点自嘲，但别油腻。
 
 只输出 JSON，不要解释，不要 markdown 代码块，格式严格如下：
@@ -410,6 +428,21 @@ def has_english_run(text, min_words=3):
         if len(seg.split()) >= min_words:
             return True
     return False
+
+
+def has_comment_hook(body):
+    """最后一段必须带一句提问；问号收尾，或问号后紧跟评论区/留言引导，都算合格。"""
+    paras = [p.strip() for p in (body or "").split("\n") if p.strip()]
+    if not paras:
+        return False
+    last = paras[-1]
+    if ("？" not in last) and ("?" not in last):
+        return False
+    if "你怎么看" in last or "你们怎么看" in last:
+        return False
+    if last.endswith(("？", "?")):
+        return True
+    return ("评论区" in last) or ("留言" in last) or ("打“" in last)
 
 
 def scrub_links(text):
@@ -609,6 +642,7 @@ def make_draft(repo, index, banned=""):
         style_key=style["key"],
         angle=style["angle"],
         opening=style["opening"],
+        ending=style["ending"],
         banned=banned_txt,
     )
     title = body = ""
@@ -631,6 +665,9 @@ def make_draft(repo, index, banned=""):
         if has_english_run(b):
             log("正文疑似摘抄英文原文，重写（第 %d 次）" % (attempt + 1))
             continue
+        if not has_comment_hook(b):
+            log("结尾缺评论钩子，重写（第 %d 次）" % (attempt + 1))
+            continue
         if banned:
             head = b.split("\n")[0][:24]
             if head and any(head[:12] and head[:12] in x for x in banned.split("\n") if x.strip()):
@@ -642,6 +679,11 @@ def make_draft(repo, index, banned=""):
     if not body:
         log("三次都没写出合格稿，改走本地模板：%s" % repo["name"])
         title, body = fallback_draft(repo, index)
+
+    # 最后一道保险：三次都没带上钩子，就在末尾补一句本篇写法专属的提问
+    if body and not has_comment_hook(body):
+        log("仍缺评论钩子，按“%s”补一句结尾" % style["key"])
+        body = body.rstrip() + "\n\n" + style["hook"]
 
     return trim_title(title), body
 
