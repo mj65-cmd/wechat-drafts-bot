@@ -373,7 +373,7 @@ PROMPT_TMPL = """你在给一个中文公众号写图文草稿，读者是对新
 {banned}
 
 写作要求（逐条遵守）：
-1. 标题：中文，14 到 24 个字，具体、有信息量，从本篇写法对应的角度取，不要复述项目名了事。不要用“震惊/必看/天花板/封神/炸裂/YYDS/速看”这类夸张词，标题结尾不要带标点。
+1. 标题：给 3 个候选标题（titles 数组），每个都是独立成句的中文，14 到 24 个字，具体、有信息量，从本篇写法对应的角度取，不要复述项目名了事。每个标题都必须把话说完：以名词或动词收尾，不许停在半句，不许以数字加单位（如 17MB、6ms、200k）、不许以逗号顿号冒号破折号或“的/和/与/在/把/这/个”这类词结尾，标题结尾不要带标点。不要用“震惊/必看/天花板/封神/炸裂/YYDS/速看”这类夸张词。
 2. 正文：中文，600 到 900 字，分成 5 到 7 个自然段，段落之间空一行。
 3. 项目简介如果是英文，先用你自己的中文大白话把它讲明白再写。正文里禁止出现连续 3 个以上英文单词的成句摘抄，禁止整段照搬原文；项目名、专有名词、技术名词可以保留英文。
 4. 正文里绝对不能出现任何网址、链接、域名、二维码，也不要写“点击阅读原文”“详见官网”这类引导。提到项目只用项目名，不写地址。
@@ -385,7 +385,7 @@ PROMPT_TMPL = """你在给一个中文公众号写图文草稿，读者是对新
 10. 语气是“一个人用大白话跟朋友讲他刚发现的东西”，允许短句、允许转折、允许一点点自嘲，但别油腻。
 
 只输出 JSON，不要解释，不要 markdown 代码块，格式严格如下：
-{{"title": "标题", "body": "正文，段落之间用两个换行分隔"}}
+{{"titles": ["候选标题一", "候选标题二", "候选标题三"], "body": "正文，段落之间用两个换行分隔"}}
 """
 
 URL_RE = re.compile(
@@ -400,6 +400,29 @@ EN_RUN_RE = re.compile(r"(?:[A-Za-z][A-Za-z'’\-]*[ \t]+){2,}[A-Za-z][A-Za-z'�
 
 TITLE_MAX = 30
 TITLE_BREAKS = "，。、；：！？,;:!?—…·（）()「」『』\"“”"
+# 残句拦截：结尾是数字+单位、或是标点/连接词，都算话没说完
+TITLE_UNIT_RE = re.compile(
+    r"(?:\d+(?:\.\d+)?)\s*(MB|GB|KB|TB|ms|s|k|w|M|G|Hz|FPS|fps|倍|字|元|个|行)\s*$"
+)
+TITLE_BAD_TAIL_CHARS = "，,、；;：:—–-…·" \
+    "的和与或及在把被给让对从这那个一是有"
+TITLE_BAD_TAIL_WORDS = ("但是", "因为", "所以", "如果", "而且", "然后", "就是", "可以")
+
+
+def title_is_fragment(t):
+    """标题是不是断在半句：数字+单位收尾、标点/连接词收尾，都判残句。"""
+    t = (t or "").strip()
+    if not t:
+        return True
+    tail = t.rstrip("”\"'）)」』")
+    if TITLE_UNIT_RE.search(tail):
+        return True
+    if tail and tail[-1] in TITLE_BAD_TAIL_CHARS:
+        return True
+    for w in TITLE_BAD_TAIL_WORDS:
+        if tail.endswith(w):
+            return True
+    return False
 
 
 def trim_title(t, limit=TITLE_MAX):
@@ -428,6 +451,22 @@ def has_english_run(text, min_words=3):
         if len(seg.split()) >= min_words:
             return True
     return False
+
+
+def title_ok(t, banned=""):
+    """标题是否合格：够长、不残句、无链接、无英文连写、不同批撞开头。"""
+    t = (t or "").strip()
+    if len(t) < 10:
+        return False
+    if title_is_fragment(t):
+        return False
+    if URL_RE.search(t):
+        return False
+    if has_english_run(t):
+        return False
+    if banned and t[:12] and any(t[:12] in x for x in banned.split("\n") if x.strip()):
+        return False
+    return True
 
 
 def has_comment_hook(body):
@@ -576,9 +615,17 @@ def parse_draft_json(raw):
         return None
     title = str(obj.get("title") or "").strip()
     body = str(obj.get("body") or "").strip()
-    if not title or not body:
+    titles = []
+    raw_titles = obj.get("titles")
+    if isinstance(raw_titles, list):
+        titles = [str(x).strip() for x in raw_titles if str(x).strip()]
+    if title:
+        titles.insert(0, title)
+    seen_t = set()
+    titles = [x for x in titles if not (x in seen_t or seen_t.add(x))]
+    if not titles or not body:
         return None
-    return title, body
+    return titles, body
 
 
 def fallback_draft(repo, style_index=0):
@@ -646,22 +693,26 @@ def make_draft(repo, index, banned=""):
         banned=banned_txt,
     )
     title = body = ""
+    cand_titles = []
     for attempt in range(3):
         raw = llm_chat([{"role": "user", "content": prompt}])
         parsed = parse_draft_json(raw)
         if not parsed:
             log("LLM 输出解析失败，重试")
             continue
-        t, b = parsed
+        ts, b = parsed
         b = scrub_links(b)
-        t = scrub_links(t)
-        t = trim_title(t)
+        ts = [trim_title(scrub_links(x)) for x in ts]
+        ts = [x for x in ts if x]
+        for x in ts:
+            if x not in cand_titles:
+                cand_titles.append(x)
         if len(b) < 300:
             log("正文太短(%d字)，重试" % len(b))
             continue
-        if URL_RE.search(b) or URL_RE.search(t):
+        if URL_RE.search(b):
             log("正文仍含链接，二次清洗")
-            b, t = scrub_links(b), trim_title(scrub_links(t))
+            b = scrub_links(b)
         if has_english_run(b):
             log("正文疑似摘抄英文原文，重写（第 %d 次）" % (attempt + 1))
             continue
@@ -673,12 +724,26 @@ def make_draft(repo, index, banned=""):
             if head and any(head[:12] and head[:12] in x for x in banned.split("\n") if x.strip()):
                 log("开头与同批其它篇雷同，重写")
                 continue
-        title, body = t, b
+        pick = next((x for x in ts if title_ok(x, banned)), None)
+        if not pick:
+            log("候选标题全是残句，重写（第 %d 次）" % (attempt + 1))
+            continue
+        title, body = pick, b
         break
 
     if not body:
         log("三次都没写出合格稿，改走本地模板：%s" % repo["name"])
         title, body = fallback_draft(repo, index)
+
+    # 标题仍不合格：退回候选里“最完整”的那一条（不残句的优先，其次最长）
+    if not title_ok(title, banned) and cand_titles:
+        good = [x for x in cand_titles if title_ok(x, banned)]
+        if not good:
+            whole = [x for x in cand_titles if not title_is_fragment(x)]
+            good = whole or cand_titles
+        picked = max(good, key=len)
+        log("标题不合格，退回备选里最完整的一条：%s" % picked)
+        title = picked
 
     # 最后一道保险：三次都没带上钩子，就在末尾补一句本篇写法专属的提问
     if body and not has_comment_hook(body):
