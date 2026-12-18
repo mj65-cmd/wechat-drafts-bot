@@ -383,9 +383,13 @@ PROMPT_TMPL = """你在给一个中文公众号写图文草稿，读者是对新
 8. 不要写“以上就是”“希望能帮到你”这类收尾总结。
 9. 正文最后一段必须只放一句提问，能引发评论区讨论或让人打词表态，不要问“你怎么看”，不要写成两句以上。
 10. 语气是“一个人用大白话跟朋友讲他刚发现的东西”，允许短句、允许转折、允许一点点自嘲，但别油腻。
+11. 摘要（summary）：60 到 110 字，一到两句，只写本篇最硬的利益点或最该避开的坑，做成转发卡片上的独立判断。
+    摘要严禁照抄或改写正文第一段的第一句（开头那句结论属于正文，不属于摘要），用词要和第一段明显不同，
+    不许出现链接、域名、项目地址，也不许出现“本文/以上/总之”这类词。
+12. 配图不连续紧挨：正文至少 5 段，第 4 段之后要能自然接住第二张图，别把两张图挤在同一处。
 
 只输出 JSON，不要解释，不要 markdown 代码块，格式严格如下：
-{{"titles": ["候选标题一", "候选标题二", "候选标题三"], "body": "正文，段落之间用两个换行分隔"}}
+{{"titles": ["候选标题一", "候选标题二", "候选标题三"], "summary": "独立于第一段的摘要", "body": "正文，段落之间用两个换行分隔"}}
 """
 
 URL_RE = re.compile(
@@ -615,6 +619,7 @@ def parse_draft_json(raw):
         return None
     title = str(obj.get("title") or "").strip()
     body = str(obj.get("body") or "").strip()
+    summary = str(obj.get("summary") or "").strip()
     titles = []
     raw_titles = obj.get("titles")
     if isinstance(raw_titles, list):
@@ -625,7 +630,80 @@ def parse_draft_json(raw):
     titles = [x for x in titles if not (x in seen_t or seen_t.add(x))]
     if not titles or not body:
         return None
-    return titles, body
+    return titles, body, summary
+
+
+SUMMARY_MIN, SUMMARY_MAX = 40, 120
+# 摘要和正文首段共用的“同款开头”阈值：连续 10 个字重合就算照抄
+SUMMARY_OVERLAP = 10
+
+
+def _longest_common(a, b):
+    """返回 a、b 之间最长的公共连续子串长度（只用于判重，不做模糊匹配）。"""
+    if not a or not b:
+        return 0
+    best = 0
+    prev = [0] * (len(b) + 1)
+    for i in range(1, len(a) + 1):
+        cur = [0] * (len(b) + 1)
+        for j in range(1, len(b) + 1):
+            if a[i - 1] == b[j - 1]:
+                cur[j] = prev[j - 1] + 1
+                if cur[j] > best:
+                    best = cur[j]
+        prev = cur
+    return best
+
+
+def summary_ok(summary, body):
+    """摘要必须独立于首段：长度够、不带链接、不摘英文原文、不和首段撞句。"""
+    s = (summary or "").strip()
+    if not s:
+        return False
+    if not (SUMMARY_MIN <= len(s) <= SUMMARY_MAX):
+        return False
+    if URL_RE.search(s) or has_english_run(s):
+        return False
+    first = (body or "").strip().split("\n")[0]
+    if first and _longest_common(s, first) >= SUMMARY_OVERLAP:
+        return False
+    if s[:12] and s[:12] in (body or ""):
+        return False
+    return True
+
+
+def fallback_summary(body):
+    """LLM 没给合格摘要时，从正文里挑“代价/失望/风险”那段压成一句，绝不碰首段。"""
+    paras = [p.strip() for p in (body or "").split("\n") if p.strip()]
+    keys = ("失望", "不顺手", "风险", "坑", "代价", "缺点", "问题", "不建议")
+    pick = next((p for p in paras[1:] if any(k in p for k in keys)), "")
+    if not pick and len(paras) > 1:
+        pick = paras[-2] if len(paras) > 2 else paras[-1]
+    if not pick:
+        return ""
+    cut = pick
+    if len(cut) > SUMMARY_MAX:
+        cut = cut[:SUMMARY_MAX]
+        stop = max(cut.rfind("。"), cut.rfind("，"), cut.rfind("；"))
+        if stop >= SUMMARY_MIN - 10:
+            cut = cut[:stop]
+    return cut.strip()
+
+
+def image_anchors(n_images, n_paras):
+    """配图不连续紧挨：第 1 张在第 1 段后，后面每张至少隔 2 段。"""
+    if n_images <= 0:
+        return []
+    n_paras = max(n_paras, 2)
+    anchors = [1]
+    for _ in range(n_images - 1):
+        nxt = anchors[-1] + 3
+        if nxt > n_paras:
+            nxt = min(n_paras, anchors[-1] + 2)
+        if nxt <= anchors[-1]:
+            nxt = anchors[-1] + 1
+        anchors.append(nxt)
+    return anchors
 
 
 def fallback_draft(repo, style_index=0):
@@ -672,7 +750,16 @@ def fallback_draft(repo, style_index=0):
             "所以问题来了：你是那种愿意先读文档的人，还是先瞎点再说的人？"
         ) % (opening, name)
 
-    return trim_title(title), body
+    return trim_title(title), body, FALLBACK_SUMMARIES.get(
+        style["key"], fallback_summary(body))
+
+
+# 模板兜底稿的摘要：独立于首段，只讲取舍和代价
+FALLBACK_SUMMARIES = {
+    "测评向": "能省几步重复动作，但可调的地方也少；需求一旦偏离它的默认路子，绕回来的功夫不比原来省。",
+    "场景痛点向": "把原来要手动串的环节压成一两步，常规场景够用；偏门需求还是得回到老办法手动来。",
+    "反常识向": "它的门槛不在功能多少，在默认你已经会用了；要精细控制的话，把细节藏起来反而更费劲。",
+}
 
 
 def make_draft(repo, index, banned=""):
@@ -692,7 +779,7 @@ def make_draft(repo, index, banned=""):
         ending=style["ending"],
         banned=banned_txt,
     )
-    title = body = ""
+    title = body = summary = ""
     cand_titles = []
     for attempt in range(3):
         raw = llm_chat([{"role": "user", "content": prompt}])
@@ -700,8 +787,9 @@ def make_draft(repo, index, banned=""):
         if not parsed:
             log("LLM 输出解析失败，重试")
             continue
-        ts, b = parsed
+        ts, b, sm = parsed
         b = scrub_links(b)
+        sm = scrub_links(sm)
         ts = [trim_title(scrub_links(x)) for x in ts]
         ts = [x for x in ts if x]
         for x in ts:
@@ -719,6 +807,9 @@ def make_draft(repo, index, banned=""):
         if not has_comment_hook(b):
             log("结尾缺评论钩子，重写（第 %d 次）" % (attempt + 1))
             continue
+        if not summary_ok(sm, b):
+            log("摘要照抄首段或长度不合规，重写（第 %d 次）" % (attempt + 1))
+            continue
         if banned:
             head = b.split("\n")[0][:24]
             if head and any(head[:12] and head[:12] in x for x in banned.split("\n") if x.strip()):
@@ -728,12 +819,12 @@ def make_draft(repo, index, banned=""):
         if not pick:
             log("候选标题全是残句，重写（第 %d 次）" % (attempt + 1))
             continue
-        title, body = pick, b
+        title, body, summary = pick, b, sm
         break
 
     if not body:
         log("三次都没写出合格稿，改走本地模板：%s" % repo["name"])
-        title, body = fallback_draft(repo, index)
+        title, body, summary = fallback_draft(repo, index)
 
     # 标题仍不合格：退回候选里“最完整”的那一条（不残句的优先，其次最长）
     if not title_ok(title, banned) and cand_titles:
@@ -750,7 +841,12 @@ def make_draft(repo, index, banned=""):
         log("仍缺评论钩子，按“%s”补一句结尾" % style["key"])
         body = body.rstrip() + "\n\n" + style["hook"]
 
-    return trim_title(title), body
+    # 摘要最后一道保险：还不合格就从正文的代价段压一句，绝不退回首段那句
+    if body and not summary_ok(summary, body):
+        log("摘要仍不合格，按正文里的代价段压一句")
+        summary = FALLBACK_SUMMARIES.get(style["key"], "") or fallback_summary(body)
+
+    return trim_title(title), body, summary
 
 
 # ---------------------------------------------------------------- 主流程
@@ -822,7 +918,7 @@ def main():
             continue
 
         try:
-            title, body = make_draft(repo, len(drafts), "\n".join(banned_heads))
+            title, body, summary = make_draft(repo, len(drafts), "\n".join(banned_heads))
         except Exception as e:                      # 单篇失败不影响整体
             log("  写稿异常，跳过：%s" % e)
             continue
@@ -833,19 +929,35 @@ def main():
 
         (slot / "title.txt").write_text(title + "\n", encoding="utf-8")
         (slot / "body.txt").write_text(body + "\n", encoding="utf-8")
+        if summary:
+            (slot / "summary.txt").write_text(summary + "\n", encoding="utf-8")
+        paras = [p for p in body.split("\n") if p.strip()]
+        anchors = image_anchors(len(saved), len(paras))
+        layout = [
+            {"file": p.name, "after_paragraph": anchors[i] if i < len(anchors) else len(paras)}
+            for i, p in enumerate(saved)
+        ]
         meta = {
             "index": len(drafts) + 1,
             "title": title,
             "title_len": len(title),
+            "summary": summary,
+            "summary_len": len(summary),
+            "summary_independent": bool(summary) and summary_ok(summary, body),
             "body_len": len(body),
             "body_has_url": bool(URL_RE.search(body)),
+            "paragraph_count": len(paras),
             "project": repo["full_name"],
             "project_desc": repo["description"],
             "stars": repo["stars"],
             "language": repo["language"],
             "window_days": window_used,
             "images": [p.name for p in saved],
-            "image_tip": "按顺序插在正文第 1 段之后，GIF 若超 10MB 公众号会转成静态图",
+            "image_layout": layout,
+            "image_tip": (
+                "配图不许连续紧挨：按 image_layout 的 after_paragraph 逐个插入"
+                "（第 1 张在第 1 段后，后续每张至少隔 2 段）；GIF 若超 10MB 公众号会转成静态图"
+            ),
             "generated_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         }
         (slot / "draft.json").write_text(
@@ -859,10 +971,12 @@ def main():
         "本次自动生成 %d 篇公众号草稿，每篇一个文件夹。\n\n"
         "每个文件夹里：\n"
         "  title.txt   标题，复制到公众号标题栏\n"
+        "  summary.txt 摘要，填到“文章设置-摘要”，已做成独立于首段的利益点/避坑判断\n"
         "  body.txt    正文纯文本，全选粘贴即可，已去掉所有网址链接\n"
-        "  image-0X    配图，按序号顺序插在正文中间\n"
-        "  draft.json  机器可读信息（项目来源、字数、生成时间）\n\n"
-        "注意：正文里没有任何链接和域名，发布前不需要再清洗。\n" % len(drafts),
+        "  image-0X    配图，按 draft.json 里 image_layout 的 after_paragraph 插入，不许连续紧挨\n"
+        "  draft.json  机器可读信息（摘要、段落数、每张图的插入段位、项目来源、生成时间）\n\n"
+        "两条硬规则：摘要独立于正文首段，不照抄开头；配图错开，第 1 张在第 1 段后，后续每张至少隔 2 段。\n"
+        "正文里没有任何链接和域名，发布前不需要再清洗。\n" % len(drafts),
         encoding="utf-8",
     )
 
