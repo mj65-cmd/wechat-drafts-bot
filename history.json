@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-18T16:14:15+00:00",
+  "updated_at": "2026-12-18T16:26:53+00:00",
   "repos": [
     {
       "full_name": "walidboulanouar/freefall",
@@ -25,6 +25,18 @@
     {
       "full_name": "SirilLM/siri-llm",
       "used_at": "2026-12-18T16:14:15+00:00"
+    },
+    {
+      "full_name": "jonathanmuller/NoModem",
+      "used_at": "2026-12-18T16:26:53+00:00"
+    },
+    {
+      "full_name": "huami1314/Facet",
+      "used_at": "2026-12-18T16:26:53+00:00"
+    },
+    {
+      "full_name": "cayden970207/nb3-pixel-character-craft",
+      "used_at": "2026-12-18T16:26:53+00:00"
     }
   ]
 }
