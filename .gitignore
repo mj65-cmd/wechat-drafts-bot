@@ -1,0 +1,6 @@
+# 解压后的草稿目录只用于上传 artifact，不进 git（ZIP 会进 git）
+output/latest/
+
+__pycache__/
+*.pyc
+.DS_Store
