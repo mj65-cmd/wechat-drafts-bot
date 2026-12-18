@@ -299,11 +299,44 @@ def save_history(history, used):
 
 # ---------------------------------------------------------------- LLM 写作
 
-ANGLES = [
-    "从“这玩意儿到底解决了谁的什么麻烦”切入：先讲一个具体到能对号入座的使用场景，再说它为什么值得看",
-    "从“同类东西为什么都不顺手”切入：用对比的方式讲清楚它做对了哪一两件事",
-    "从“普通人能不能自己上手”切入：重点讲门槛、依赖、容易踩的坑",
-    "从“一个很小的设计决定了体验”切入：抓一个细节放大讲，再带出整体",
+# 三种互斥写法：同一批里每篇只用一种，禁止互相借用开头与过渡句
+STYLES = [
+    {
+        "key": "测评向",
+        "angle": (
+            "用测评口吻写。第一段直接给你的结论（值不值得花时间试），"
+            "后面两到三段讲你实际会看的点：上手要几步、能替代掉原来哪件事、哪里会让你失望，"
+            "最后一段给明确的“适合谁 / 不适合谁”。"
+        ),
+        "opening": (
+            "开头第一句必须是判断句，例如“这东西我盯了两天，结论先给你”。"
+            "禁止用“最近翻到”“最近看到”“今天给大家”这类开场。"
+        ),
+        "fallback_opening": "这东西我盯了两天，结论先给：能用，但别指望它替你解决全部问题。",
+    },
+    {
+        "key": "场景痛点向",
+        "angle": (
+            "用一个具体到能对号入座的使用场景开场：什么时间、在做什么事、被哪一步卡住了、当时有多烦。"
+            "把这个场景写足，再讲它怎么把这一环接过去，最后回到那个场景收尾。"
+        ),
+        "opening": (
+            "开头第一句必须是一个具体场景或一句具体抱怨，画面感优先。"
+            "开头两段内不许出现项目名，项目名放到场景讲完之后再出现。"
+        ),
+        "fallback_opening": "手上同时开着六个窗口，来回切到第七次的时候，人是真的会烦。",
+    },
+    {
+        "key": "反常识向",
+        "angle": (
+            "先抛一个和直觉相反的断言（比如大家以为难点在功能，其实难点在别的地方），"
+            "用这个项目当例子把这个断言讲圆，最后承认这个断言在什么情况下不成立。"
+        ),
+        "opening": (
+            "开头第一句就得是反直觉的断言，直接砸出来，不铺垫、不介绍项目、不解释背景。"
+        ),
+        "fallback_opening": "这类工具真正难的地方从来不是功能少，是它默认你已经知道该怎么用。",
+    },
 ]
 
 PROMPT_TMPL = """你在给一个中文公众号写图文草稿，读者是对新工具感兴趣的普通人和小团队。
@@ -311,21 +344,27 @@ PROMPT_TMPL = """你在给一个中文公众号写图文草稿，读者是对新
 下面是一个最近在 GitHub 上 star 增长较快的新项目：
 
 项目名：{name}
-一句话简介：{desc}
+项目简介（可能是英文原文，仅供你理解，严禁照抄）：{desc}
 主要语言：{lang}
 相关标签：{topics}
 
+本篇指定写法：{style_key}
+{angle}
+{opening}
+
+{banned}
+
 写作要求（逐条遵守）：
-1. 标题：中文，14 到 24 个字，具体、有信息量。不要用“震惊/必看/天花板/封神/炸裂/YYDS/速看”这类夸张词，标题结尾不要带标点。
-2. 正文：中文，700 到 1000 字，分成 5 到 7 个自然段，段落之间空一行。
-3. 正文里绝对不能出现任何网址、链接、域名、二维码，也不要写“点击阅读原文”“详见官网”这类引导。提到项目只用项目名，不写地址。
-4. 不要出现“首先/其次/最后/综上所述/总的来说/值得注意的是/在当今这个时代/在这个信息爆炸的时代”这类套话。
-5. 不要用“赋能/闭环/抓手/颗粒度/底层逻辑/生态位”这类空词。
-6. 不要写 star 数、不要写英文长句、不要罗列技术名词清单。
-7. 不要写“以上就是”“希望能帮到你”这类收尾总结。
-8. 最后一段必须是一个有立场、能引发评论区讨论的具体问题，不要问“你怎么看”。
-9. 语气是“一个人用大白话跟朋友讲他刚发现的东西”，允许短句、允许转折、允许一点点自嘲，但别油腻。
-10. 切入角度：{angle}
+1. 标题：中文，14 到 24 个字，具体、有信息量，从本篇写法对应的角度取，不要复述项目名了事。不要用“震惊/必看/天花板/封神/炸裂/YYDS/速看”这类夸张词，标题结尾不要带标点。
+2. 正文：中文，600 到 900 字，分成 5 到 7 个自然段，段落之间空一行。
+3. 项目简介如果是英文，先用你自己的中文大白话把它讲明白再写。正文里禁止出现连续 3 个以上英文单词的成句摘抄，禁止整段照搬原文；项目名、专有名词、技术名词可以保留英文。
+4. 正文里绝对不能出现任何网址、链接、域名、二维码，也不要写“点击阅读原文”“详见官网”这类引导。提到项目只用项目名，不写地址。
+5. 不要出现“首先/其次/最后/综上所述/总的来说/值得注意的是/在当今这个时代/在这个信息爆炸的时代”这类套话。
+6. 不要用“赋能/闭环/抓手/颗粒度/底层逻辑/生态位”这类空词。
+7. 不要写 star 数、不要罗列技术名词清单、不要写作者背景故事。
+8. 不要写“以上就是”“希望能帮到你”这类收尾总结。
+9. 最后一段必须是一个有立场、能引发评论区讨论的具体问题，不要问“你怎么看”。
+10. 语气是“一个人用大白话跟朋友讲他刚发现的东西”，允许短句、允许转折、允许一点点自嘲，但别油腻。
 
 只输出 JSON，不要解释，不要 markdown 代码块，格式严格如下：
 {{"title": "标题", "body": "正文，段落之间用两个换行分隔"}}
@@ -338,6 +377,39 @@ URL_RE = re.compile(
     re.I,
 )
 MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+# 连续 3 个以上英文单词 = 疑似照抄英文原文
+EN_RUN_RE = re.compile(r"(?:[A-Za-z][A-Za-z'’\-]*[ \t]+){2,}[A-Za-z][A-Za-z'’\-]*")
+
+TITLE_MAX = 30
+TITLE_BREAKS = "，。、；：！？,;:!?—…·（）()「」『』\"“”"
+
+
+def trim_title(t, limit=TITLE_MAX):
+    """标题超长时不硬切：优先在标点处收尾，其次在英文词边界，最后才硬截。"""
+    t = (t or "").strip().strip("《》\"'“”「」").strip()
+    if len(t) <= limit:
+        return t
+    head = t[:limit]
+    for i in range(len(head) - 1, max(0, limit // 2), -1):
+        if head[i] in TITLE_BREAKS:
+            cut = head[:i].strip().rstrip("，。、；：,;:—-…·")
+            if len(cut) >= 8:
+                return cut
+    j = head.rfind(" ")
+    if j >= max(8, limit // 3):
+        return head[:j].strip()
+    return head.strip()
+
+
+def has_english_run(text, min_words=3):
+    """正文里是否出现连续多个英文单词（疑似摘抄原文）。项目名单独出现不算。"""
+    if not text:
+        return False
+    for m in EN_RUN_RE.finditer(text):
+        seg = m.group(0).strip()
+        if len(seg.split()) >= min_words:
+            return True
+    return False
 
 
 def scrub_links(text):
@@ -357,59 +429,103 @@ def norm_chat_urls(base):
         return []
     if b.endswith("/chat/completions"):
         return [b]
+    if b.endswith("/openai"):            # 例如 .../text.pollinations.ai/openai
+        return [b + "/chat/completions"]
     if re.search(r"/v\d+$", b):
         return [b + "/chat/completions"]
     return [b + "/v1/chat/completions", b + "/chat/completions"]
 
 
+# 主通道不可用（欠费/余额不足/限流）时自动降级到这个免密钥端点，保证流水线不空转
+FALLBACK_BASE = (os.environ.get("LLM_FALLBACK_BASE") or "https://text.pollinations.ai/openai").strip()
+FALLBACK_MODEL = (os.environ.get("LLM_FALLBACK_MODEL") or "openai-fast").strip()
+
+
+def _providers():
+    out = []
+    if LLM_KEY and LLM_BASE and LLM_MODEL:
+        out.append((LLM_BASE, LLM_MODEL, LLM_KEY, "主通道"))
+    if FALLBACK_BASE and FALLBACK_MODEL:
+        out.append((FALLBACK_BASE, FALLBACK_MODEL, "", "免密钥兜底"))
+    return out
+
+
 def llm_chat(messages, max_tokens=2200):
-    if not (LLM_KEY and LLM_BASE and LLM_MODEL):
-        log("LLM 三件套不全，跳过调用")
+    providers = _providers()
+    if not providers:
+        log("LLM 没有任何可用通道，跳过调用")
         return None
-    payload = {
-        "model": LLM_MODEL,
-        "messages": messages,
-        "temperature": 0.9,
-        "max_tokens": max_tokens,
-        "stream": False,
-    }
-    headers = {"Authorization": "Bearer " + LLM_KEY, "Content-Type": "application/json"}
 
-    for url in norm_chat_urls(LLM_BASE):
-        for attempt in range(3):
-            try:
-                r = requests.post(url, json=payload, headers=headers, timeout=120)
-            except requests.RequestException as e:
-                log("LLM 网络异常(%s): %s" % (url, e))
-                time.sleep(3 * (attempt + 1))
-                continue
+    for base, model, key, tag in providers:
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.9,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        headers = {
+            "Content-Type": "application/json",
+            # 免密钥端点会按 UA 路由：requests 默认 UA 会被指到一个失效的模型别名
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            # 响应会被中间层缓存，同一个请求体会反复拿到旧的报错
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        }
+        if key:
+            headers["Authorization"] = "Bearer " + key
 
-            if r.status_code == 404 and attempt == 0:
-                log("LLM 404，换下一个地址试")
-                break
-            if r.status_code in (429, 500, 502, 503, 504):
-                log("LLM %s，退避重试" % r.status_code)
-                time.sleep(5 * (attempt + 1))
-                continue
-            if r.status_code != 200:
-                log("LLM 报错 %s: %s" % (r.status_code, (r.text or "")[:300]))
-                break
+        for url in norm_chat_urls(base):
+            for attempt in range(3):
+                try:
+                    r = requests.post(url, json=payload, headers=headers, timeout=120)
+                except requests.RequestException as e:
+                    log("%s 网络异常(%s): %s" % (tag, url, e))
+                    time.sleep(3 * (attempt + 1))
+                    continue
 
-            try:
-                data = r.json()
-            except ValueError:
-                log("LLM 返回不是 JSON")
-                break
+                if r.status_code == 404 and attempt == 0:
+                    log("%s 404，换下一个地址试" % tag)
+                    break
+                if r.status_code == 402:
+                    # 免密钥端点会回 "Free limit reached ... Retry after Ns"，按它给的秒数等
+                    wait = 45
+                    hit = re.search(r"Retry after (\d+)s", r.text or "")
+                    if hit:
+                        wait = max(5, min(int(hit.group(1)) + 3, 70))
+                    if attempt < 2:
+                        log("%s 免费额度限流，等 %ss 再试" % (tag, wait))
+                        time.sleep(wait)
+                        continue
+                    log("%s 限流没解除，换下一个通道" % tag)
+                    break
+                if r.status_code in (429, 500, 502, 503, 504):
+                    log("%s %s，退避重试" % (tag, r.status_code))
+                    time.sleep(5 * (attempt + 1))
+                    continue
+                if r.status_code != 200:
+                    log("%s 报错 %s: %s" % (tag, r.status_code, (r.text or "")[:200]))
+                    break
 
-            content = ""
-            try:
-                content = data["choices"][0]["message"]["content"] or ""
-            except (KeyError, IndexError, TypeError):
+                try:
+                    data = r.json()
+                except ValueError:
+                    log("%s 返回不是 JSON" % tag)
+                    break
+
                 content = ""
-            if content.strip():
-                return content.strip()
-            log("LLM 返回空内容，重试")
-            time.sleep(2)
+                try:
+                    content = data["choices"][0]["message"]["content"] or ""
+                except (KeyError, IndexError, TypeError):
+                    content = ""
+                if content.strip():
+                    log("%s 调用成功（model=%s）" % (tag, model))
+                    return content.strip()
+                log("%s 返回空内容，重试" % tag)
+                time.sleep(2)
+
+    log("所有 LLM 通道均失败，本篇改走本地模板")
     return None
 
 
@@ -435,57 +551,102 @@ def parse_draft_json(raw):
     return title, body
 
 
-def fallback_draft(repo):
-    """LLM 挂了也要出稿：用模板兜底，保证流水线不空转。"""
+def fallback_draft(repo, style_index=0):
+    """LLM 全挂了也要出稿：按三种写法分别兜底，保证同批 3 篇不重复、且不夹英文原文。"""
     name = repo["name"]
-    title = "%s 这个新项目，解决了同类东西最烦的那一步" % name
-    body = (
-        "最近翻到一个新项目，叫 %s。\n\n"
-        "%s\n\n"
-        "同类的东西我也用过几个，最大的毛病通常不是功能少，而是上手这一步太折腾。"
-        "它把这一层包掉了，装完能直接用，不用先研究半天配置。\n\n"
-        "当然也别指望它什么都能干。它更适合当一个顺手的工具，而不是万能的方案。"
-        "如果你的场景刚好对得上，会比较省事；如果对不上，就还是老办法更靠谱。\n\n"
-        "你现在遇到这类需求，是习惯自己拼一套，还是直接找个现成的用？"
-    ) % (name, repo["description"])
-    return title, body
+    style = STYLES[style_index % len(STYLES)]
+    opening = style["fallback_opening"]
+
+    if style["key"] == "测评向":
+        title = "%s 值不值得试我的判断" % name
+        body = (
+            "%s\n\n"
+            "先说结论：它是个偏实用的小工具，能省下一点重复动作，但不会帮你把活全干完。"
+            "想靠它一步到位，会失望；想少折腾几步，够用。\n\n"
+            "上手这块，装完能直接跑，不用先啃一堆配置文件。它的取舍很明显——"
+            "把复杂的东西藏起来，代价是可调的地方也少。\n\n"
+            "不顺手的地方也有：一旦你的需求和它的默认路子不一样，绕回来的功夫不比原办法少。"
+            "所以它更适合那类需求稳定、不打算深度改造的人。\n\n"
+            "最后一句实话：这类新项目，最大的风险不是不好用，是过两个月没人维护了。"
+            "你会为了省几步路，去赌一个新东西的维护周期吗？"
+        ) % (style["fallback_opening"] + " 这次说的是 %s。" % name)
+    elif style["key"] == "场景痛点向":
+        title = "%s 这类活我烦了很多年" % name
+        body = (
+            "%s\n\n"
+            "这种时候最想要的不是功能更多，是有人把中间那几步接过去。%s 做的就是这件事，"
+            "它把原来要手动串起来的环节压成一两步。\n\n"
+            "用起来的顺序很直白：装好，把要处理的东西丢给它，等结果。"
+            "不需要先建工程、先配环境、先想清楚参数怎么给。\n\n"
+            "当然它有它管不到的地方。真遇到偏门需求，还是得回到老办法，手动来一遍。"
+            "只是常规情况下，那个让人想摔鼠标的环节，确实没了。\n\n"
+            "你平时最想被自动接过去的是哪一步？我猜每个人答案都不一样。"
+        ) % (opening, name)
+    else:
+        title = "%s 让我改了个看法" % name
+        body = (
+            "%s\n\n"
+            "我以前一直觉得，这类工具的门槛在于功能够不够全。看了 %s 之后我改主意了——"
+            "门槛根本不在功能，在于它默认你已经有耐心读完说明。\n\n"
+            "这个东西反着来：默认你什么都不想读，装完就给你一个能跑的状态，"
+            "想调再往下翻。功能确实不多，但它把“先能跑起来”这件事做在了前面。\n\n"
+            "不过这个判断也有失效的时候。如果你要的是精细控制，它这种把细节藏起来的做法，"
+            "反而会让你多绕一圈。\n\n"
+            "所以问题来了：你是那种愿意先读文档的人，还是先瞎点再说的人？"
+        ) % (opening, name)
+
+    return trim_title(title), body
 
 
-def make_draft(repo, index):
+def make_draft(repo, index, banned=""):
+    style = STYLES[index % len(STYLES)]
+    banned_txt = (
+        "同批其它篇已经用过的开头，本篇严禁重复或改写后复用：\n%s" % banned
+        if banned else "本篇是同批第一篇，没有需要回避的开头。"
+    )
     prompt = PROMPT_TMPL.format(
         name=repo["name"],
         desc=repo["description"],
         lang=repo["language"],
         topics="、".join(repo["topics"]) or "无",
-        angle=ANGLES[index % len(ANGLES)],
+        style_key=style["key"],
+        angle=style["angle"],
+        opening=style["opening"],
+        banned=banned_txt,
     )
     title = body = ""
-    for _ in range(2):
+    for attempt in range(3):
         raw = llm_chat([{"role": "user", "content": prompt}])
         parsed = parse_draft_json(raw)
         if not parsed:
-            log("LLM 输出解析失败，重试一次")
+            log("LLM 输出解析失败，重试")
             continue
         t, b = parsed
         b = scrub_links(b)
         t = scrub_links(t)
+        t = trim_title(t)
         if len(b) < 300:
             log("正文太短(%d字)，重试" % len(b))
             continue
         if URL_RE.search(b) or URL_RE.search(t):
-            log("正文still含链接，二次清洗")
-            b, t = scrub_links(b), scrub_links(t)
+            log("正文仍含链接，二次清洗")
+            b, t = scrub_links(b), trim_title(scrub_links(t))
+        if has_english_run(b):
+            log("正文疑似摘抄英文原文，重写（第 %d 次）" % (attempt + 1))
+            continue
+        if banned:
+            head = b.split("\n")[0][:24]
+            if head and any(head[:12] and head[:12] in x for x in banned.split("\n") if x.strip()):
+                log("开头与同批其它篇雷同，重写")
+                continue
         title, body = t, b
         break
 
     if not body:
-        log("改用模板兜底：%s" % repo["name"])
-        title, body = fallback_draft(repo)
+        log("三次都没写出合格稿，改走本地模板：%s" % repo["name"])
+        title, body = fallback_draft(repo, index)
 
-    title = title.strip().strip("《》\"'“”").strip()
-    if len(title) > 30:
-        title = title[:30]
-    return title, body
+    return trim_title(title), body
 
 
 # ---------------------------------------------------------------- 主流程
@@ -528,6 +689,7 @@ def main():
 
     # 2) 逐个尝试：要有图 + 能写出稿
     drafts, failed_llm = [], 0
+    banned_heads = []          # 同批已用过的开头，后面几篇必须回避
     for repo in candidates:
         if len(drafts) >= TOP_N or failed_llm >= MAX_FAILED_LLM:
             break
@@ -556,7 +718,7 @@ def main():
             continue
 
         try:
-            title, body = make_draft(repo, len(drafts))
+            title, body = make_draft(repo, len(drafts), "\n".join(banned_heads))
         except Exception as e:                      # 单篇失败不影响整体
             log("  写稿异常，跳过：%s" % e)
             continue
@@ -585,6 +747,7 @@ def main():
         (slot / "draft.json").write_text(
             json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         drafts.append(repo)
+        banned_heads.append(title + "｜" + body.split("\n")[0][:30])
         log("  成稿：%s（正文 %d 字）" % (title, len(body)))
 
     # 3) README 说明
