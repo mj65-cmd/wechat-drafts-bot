@@ -42,6 +42,23 @@ OUT_ROOT = pathlib.Path("output")
 LATEST = OUT_ROOT / "latest"
 HISTORY = pathlib.Path("history.json")
 
+# ---- 抓源顺序：第一顺位 HelloGitHub 榜单，第二顺位 GitHub 搜索（仅兜底） ----
+HG_API = "https://api.hellogithub.com/v1/"
+HG_DETAIL = "https://hellogithub.com/repository/%s"
+HG_SORT = "featured"          # 精选/月度榜单排序
+HG_PAGES = 2                  # 每页 20 条，抓 2 页 = 40 条选题索引
+HG_ITEM_KEEP_DAYS = 180       # 榜单条目的 updated_at 超过这么多天就不算新选题
+# 榜单页硬过滤：书单 / 纯教程 / 纯资料 一律不进候选
+HG_SKIP_RE = re.compile(
+    r"(书籍|书单|教程|课程|学习路线|入门指南|面试|awesome|curated list|"
+    r"cheatsheet|cheat sheet|资料合集|资源合集|roadmap|collection of|"
+    r"tutorial|handbook|笔记合集|文档翻译)",
+    re.I,
+)
+# 事实底座门槛：README 太短 / 关键事实太少，判素材不足，跳过不硬写
+MIN_README_CHARS = 500
+MIN_FACTS_CHARS = 200
+
 GH_TOKEN = (os.environ.get("GITHUB_TOKEN") or "").strip()
 LLM_KEY = (os.environ.get("LLM_API_KEY") or "").strip()
 LLM_BASE = (os.environ.get("LLM_BASE_URL") or "").strip()
@@ -155,6 +172,8 @@ def pick_image_urls(readme, full_name, branch, limit=6):
     for src in raw:
         if BADGE_RE.search(src):
             continue
+        if IMAGE_NAME_SKIP_RE.search(src):      # logo/icon/avatar/赞助码 一律不当配图
+            continue
         url = resolve_image_url(src, full_name, branch)
         if not url or url in seen:
             continue
@@ -208,7 +227,261 @@ def download_image(url, dest, max_bytes=12 * 1024 * 1024):
     return path
 
 
-# ---------------------------------------------------------------- 候选项目
+# ---------------------------------------------------------------- HelloGitHub 第一顺位
+
+def norm_key(full_name):
+    """owner/repo 归一化：去空格、转小写，两个源统一用这个键做去重。"""
+    return (full_name or "").strip().strip("/").lower()
+
+
+def hg_fetch(page=1):
+    """抓一页 HelloGitHub 榜单。返回条目列表；网络或结构异常返回 []。"""
+    try:
+        r = requests.get(HG_API, params={"sort_by": HG_SORT, "page": page},
+                         headers={"User-Agent": UA, "Accept": "application/json"},
+                         timeout=30)
+        if r.status_code != 200:
+            log("HelloGitHub 第 %d 页 HTTP %d" % (page, r.status_code))
+            return []
+        data = r.json()
+    except (requests.RequestException, ValueError) as e:
+        log("HelloGitHub 第 %d 页抓取失败：%s" % (page, e))
+        return []
+    if not isinstance(data, dict) or not data.get("success", True):
+        log("HelloGitHub 第 %d 页返回结构不对" % page)
+        return []
+    items = data.get("data") or []
+    if not isinstance(items, list):
+        return []
+    log("HelloGitHub 第 %d 页：%d 条（has_more=%s）" % (page, len(items), data.get("has_more")))
+    return [it for it in items if isinstance(it, dict) and "/" in str(it.get("full_name") or "")]
+
+
+def gh_repo_meta(full_name):
+    """用 GitHub API 补 repo 元信息（star/分支/描述/topics）；拿不到就返回 None（当作查无此仓库）。"""
+    info = gh_get("/repos/%s" % full_name, tries=2)
+    if not isinstance(info, dict):
+        return None
+    return {
+        "full_name": (info.get("full_name") or full_name).strip(),
+        "name": (info.get("name") or full_name.split("/")[-1]).strip(),
+        "description": (info.get("description") or "").strip(),
+        "stars": int(info.get("stargazers_count") or 0),
+        "forks": int(info.get("forks_count") or 0),
+        "language": (info.get("language") or "未知").strip(),
+        "topics": [t for t in (info.get("topics") or []) if isinstance(t, str)][:8],
+        "default_branch": (info.get("default_branch") or "HEAD").strip(),
+        "created_at": (info.get("created_at") or "")[:10],
+        "pushed_at": (info.get("pushed_at") or "")[:10],
+        "html_url": (info.get("html_url") or "").strip(),
+        "archived": bool(info.get("archived")),
+        "fork": bool(info.get("fork")),
+    }
+
+
+def hg_to_repo(item):
+    """HelloGitHub 条目 -> 统一 repo 结构。榜单简介只当索引，不当事实来源。"""
+    full = str(item.get("full_name") or "").strip()
+    meta = gh_repo_meta(full)
+    if not meta:
+        log("  %s 在 GitHub 上拿不到仓库信息，跳过" % full)
+        return None
+    if meta["fork"] or meta["archived"]:
+        log("  %s 是 fork/已归档，跳过" % full)
+        return None
+    # 描述优先用 GitHub 原文，榜单标题补进去帮助打分
+    meta["description"] = meta["description"] or str(item.get("summary") or "").strip()
+    meta["hg_item_id"] = str(item.get("item_id") or "")
+    meta["hg_title"] = str(item.get("title") or "").strip()
+    meta["hg_summary"] = str(item.get("summary") or "").strip()
+    meta["source"] = "hellogithub"
+    if len(meta["description"]) < 10 and len(meta["hg_summary"]) < 10:
+        return None
+    return meta
+
+
+def hg_candidates(used_before):
+    """第一顺位候选：HelloGitHub 榜单 -> GitHub 元信息 -> 过滤 -> 打分。"""
+    picked, seen = [], set()
+    for page in range(1, HG_PAGES + 1):
+        for it in hg_fetch(page):
+            full = str(it.get("full_name") or "").strip()
+            key = norm_key(full)
+            if not key or key in seen or key in used_before:
+                continue
+            seen.add(key)
+            blob = " ".join([full, str(it.get("title") or ""), str(it.get("summary") or "")])
+            if HG_SKIP_RE.search(blob) or SKIP_WORDS.search(blob):
+                log("  榜单硬过滤（书单/教程/资料）：%s" % full)
+                continue
+            up = str(it.get("updated_at") or "")[:10]
+            if up:
+                try:
+                    age = (datetime.date.today() - datetime.date.fromisoformat(up)).days
+                    if age > HG_ITEM_KEEP_DAYS:
+                        log("  榜单条目过旧（%d 天）：%s" % (age, full))
+                        continue
+                except ValueError:
+                    pass
+            repo = hg_to_repo(it)
+            if not repo:
+                continue
+            sc = topic_score(repo)
+            if sc < 0:
+                log("  榜单剔除（黑名单命中）：%s" % full)
+                continue
+            repo["topic_score"] = sc
+            picked.append(repo)
+    picked.sort(key=lambda r: (-int(r.get("topic_score") or 0), -int(r.get("stars") or 0)))
+    log("HelloGitHub 有效候选（已去重+过黑名单）：%d 个" % len(picked))
+    return picked
+
+
+# ---------------------------------------------------------------- 事实底座（README -> 白名单事实）
+
+FACT_URL_RE = re.compile(r"https?://\S+")
+FACT_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)|<img[^>]*>", re.I)
+FACT_BADGE_LINE_RE = re.compile(r"(\[!\[|shields\.io|badge|^\s*<p align|^\s*</p>)", re.I)
+FACT_SECTION_RE = re.compile(
+    r"(功能|特性|特点|亮点|怎么用|如何使用|使用方法|快速开始|安装|上手|运行|部署|"
+    r"requirements?|install|usage|quick ?start|getting started|feature|"
+    r"限制|已知问题|注意|limitations?|known issues?|caveats?|support|platform)",
+    re.I,
+)
+
+
+def readme_facts(readme, max_chars=2600):
+    """从 README 里抽“可用事实”：去掉徽章/图片/链接，保留标题与正文。
+    返回 (facts 文本, 事实字符数)。"""
+    if not readme:
+        return "", 0
+    lines = []
+    for raw in readme.split("\n"):
+        line = raw.rstrip()
+        if not line.strip():
+            lines.append("")
+            continue
+        if FACT_BADGE_LINE_RE.search(line):
+            continue
+        line = FACT_IMG_RE.sub("", line)
+        line = FACT_URL_RE.sub("", line)
+        line = line.strip()
+        if len(line) < 2:
+            continue
+        lines.append(line)
+    text = "\n".join(lines)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    # 优先保留“功能/安装/运行/限制”这类段落
+    blocks = [b.strip() for b in text.split("\n\n") if b.strip()]
+    key_blocks = [b for b in blocks if FACT_SECTION_RE.search(b[:80])]
+    picked = key_blocks + [b for b in blocks if b not in key_blocks]
+    out, total = [], 0
+    for b in picked:
+        if total + len(b) > max_chars:
+            break
+        out.append(b)
+        total += len(b)
+    facts = "\n\n".join(out).strip()
+    return facts, len(facts)
+
+
+# ---------------------------------------------------------------- 配图四层顺序
+
+IMAGE_NAME_SKIP_RE = re.compile(
+    r"(logo|icon|favicon|avatar|banner|sponsor|wechat|qrcode|qr-code|"
+    r"donate|paypal|alipay|star-history|screenshot-template)",
+    re.I,
+)
+IMG_EXT_RE = re.compile(r"\.(png|jpe?g|gif|webp)$", re.I)
+
+
+def hg_detail_image(item_id):
+    """第二层：HelloGitHub 项目详情页里的展示图（og:image）。"""
+    if not item_id:
+        return []
+    url = HG_DETAIL % item_id
+    try:
+        r = requests.get(url, headers={"User-Agent": UA}, timeout=30)
+        if r.status_code != 200:
+            return []
+        html = r.text
+    except requests.RequestException as e:
+        log("HelloGitHub 详情页抓取失败 %s: %s" % (item_id, e))
+        return []
+    got = re.findall(r'property="og:image"\s+content="([^"]+)"', html)
+    got += re.findall(r'content="([^"]+)"\s+property="og:image"', html)
+    out = []
+    for u in got:
+        u = u.strip()
+        if not u.startswith("http"):
+            continue
+        if IMAGE_NAME_SKIP_RE.search(u) or BADGE_RE.search(u):
+            continue
+        if u.lower().split("?")[0].endswith(SKIP_EXT):
+            continue
+        if u not in out:
+            out.append(u)
+    return out[:3]
+
+
+REPO_IMG_DIRS = ("screenshots", "screenshot", "assets", "docs", "docs/images",
+                 "docs/assets", "images", "img", "preview")
+
+
+def repo_dir_images(full_name, branch, limit=4):
+    """第三层：仓库 screenshots/docs/assets 目录里的真实图片。"""
+    out = []
+    for d in REPO_IMG_DIRS:
+        listing = gh_get("/repos/%s/contents/%s" % (full_name, d), tries=1)
+        if not isinstance(listing, list):
+            continue
+        for f in listing:
+            if not isinstance(f, dict) or f.get("type") != "file":
+                continue
+            name = str(f.get("name") or "")
+            if not IMG_EXT_RE.search(name):
+                continue
+            if IMAGE_NAME_SKIP_RE.search(name) or BADGE_RE.search(name):
+                continue
+            if int(f.get("size") or 0) < 12 * 1024:      # 太小基本是图标
+                continue
+            dl = str(f.get("download_url") or "")
+            if dl and dl not in out:
+                out.append(dl)
+            if len(out) >= limit:
+                return out
+        if out:
+            break
+    return out
+
+
+def collect_image_urls(repo, readme):
+    """四层顺序取图：①README 真实图 ②HelloGitHub 详情图 ③仓库 docs/assets/screenshots ④无则空（跳过该篇）。"""
+    layers = []
+    l1 = pick_image_urls(readme, repo["full_name"], repo.get("default_branch"))
+    if l1:
+        layers.append(("README", l1))
+    l2 = hg_detail_image(repo.get("hg_item_id"))
+    if l2:
+        layers.append(("HelloGitHub", l2))
+    l3 = repo_dir_images(repo["full_name"], repo.get("default_branch"))
+    if l3:
+        layers.append(("repo-docs", l3))
+    ordered, tag_of = [], {}
+    for tag, urls in layers:
+        for u in urls:
+            if u in tag_of:
+                continue
+            tag_of[u] = tag
+            ordered.append(u)
+    if ordered:
+        log("  配图来源层次：%s（共 %d 个候选）"
+            % (" + ".join("%s=%d" % (t, len(u)) for t, u in layers), len(ordered)))
+    else:
+        log("  四层都没有可用真实配图 -> 本篇跳过，不用 AI 生图/无关网图充数")
+    return ordered, tag_of
+
+
 
 SKIP_WORDS = re.compile(
     r"(awesome|curated list|roadmap|interview|cheatsheet|cheat sheet|"
@@ -219,31 +492,50 @@ SKIP_WORDS = re.compile(
 # ---- 选题偏好（直接改这两张表就能调方向，别的代码不用动） ----
 # 白名单：命中即加分，权重越大越优先。AI 应用 / 效率工具 / 自动化 / 桌面与浏览器插件 / 可视化 Demo
 TOPIC_WHITELIST = {
-    "ai ": 3, " ai": 3, "llm": 3, "gpt": 3, "agent": 3, "agentic": 3,
-    "人工智能": 3, "大模型": 3, "智能体": 3,
-    "automat": 3, "workflow": 2, "pipeline": 1,
-    "productivity": 3, "efficiency": 3, "效率": 3, "productivit": 3,
-    "copilot": 2, "rag": 2, "mcp": 2, "prompt": 2,
-    "browser extension": 3, "chrome extension": 3, "firefox addon": 3,
-    "vscode extension": 2, "plugin": 2, "插件": 3,
-    "desktop app": 3, "electron": 2, "tauri": 2, "桌面": 3,
+    # AI 应用（权重最高）
+    "ai ": 5, " ai": 5, "llm": 5, "gpt": 5, "agent": 5, "agentic": 5,
+    "人工智能": 5, "大模型": 5, "智能体": 5, "ai agent": 5, "generative": 4,
+    # 自动化 / 效率
+    "automat": 5, "自动化": 5, "workflow": 3, "pipeline": 1,
+    "productivity": 5, "efficiency": 5, "效率": 5, "productivit": 5, "提效": 5,
+    "copilot": 3, "rag": 3, "mcp": 3, "prompt": 2,
+    # 桌面 / 浏览器 / 编辑器扩展
+    "browser extension": 5, "chrome extension": 5, "firefox addon": 5,
+    "vscode extension": 2, "plugin": 2, "插件": 4,
+    "desktop app": 5, "desktop": 4, "electron": 2, "tauri": 3, "桌面": 5,
     "visualiz": 2, "visualis": 2, "dashboard": 2, "chart": 1, "可视化": 3,
     "ui": 1, "gui": 1, "web app": 1, "demo": 2, "演示": 2,
     "note": 1, "笔记": 2, "ocr": 1, "translat": 2, "翻译": 2,
     "editor": 1, "search": 1, "搜索": 2, "tts": 1, "tts ": 1, "asr": 1,
 }
 
-# 黑名单：命中任意一个词直接剔除（纯底层 / 硬件 / 开发库 / 固件）
+# 黑名单：命中任意一个词直接剔除（硬黑名单，不做任何加权救回）
+# 分组：①硬件/固件 ②底层驱动/内核 ③安全漏洞/攻防 ④网关权限/身份 ⑤纯科研 ⑥冷门 CLI
 TOPIC_BLOCK_RE = re.compile(
     r"(\besp32\b|\besp8266\b|\bstm32\b|\barduino\b|\braspberry pi pico\b|"
-    r"\bkernel\b|\bdriver\b|\bsdk\b|\bfirmware\b|\bbootloader\b|\brtos\b|"
     r"\bfpga\b|\bverilog\b|\bvhdl\b|\bbsp\b|\bhal\b|\bjtag\b|\buart\b|"
     r"\bmicrocontroller\b|\bbare[- ]metal\b|\bbootrom\b|\bchip\b|\bpcb\b|"
-    r"固件|驱动|内核|单片机|嵌入式底层)",
+    r"固件|单片机|嵌入式底层|"
+    # 底层驱动 / 内核
+    r"\bkernel\b|\bdriver\b|\bdrivers\b|\bfirmware\b|\bbootloader\b|\brtos\b|"
+    r"\bebpf\b|\bsyscall\b|\bhypervisor\b|\bmmu\b|\bdma\b|\bsdk\b|"
+    r"驱动|内核|内核模块|"
+    # 安全漏洞 / 攻防
+    r"\bvulnerabilit|\bexploit|\bpentest\b|penetration test|\bctf\b|\bcve-\d|"
+    r"security scanner|malware|ransomware|reverse engineer|\bfuzzing\b|\bfuzzer\b|"
+    r"漏洞|攻防|渗透测试|挖洞|免杀|后门|木马|"
+    # 网关权限 / 身份鉴权
+    r"\bgateway\b|\biam\b|\boidc\b|\bsaml\b|\boauth|\brbac\b|\bldap\b|"
+    r"identity provider|access control|权限模型|网关|鉴权|授权中心|单点登录|"
+    # 纯科研 / 学术
+    r"\barxiv\b|\bpreprint\b|\btheorem\b|\bpaper\b|reproducib|\bbenchmark suite\b|"
+    r"论文|科研|学术|复现实验|"
+    # 冷门 CLI / TUI
+    r"\bcli\b|\bcommand[- ]line\b|\btui\b|\bterminal ui\b|命令行工具|终端工具)",
     re.I,
 )
 
-MIN_TOPIC_SCORE = 1          # 白名单至少命中一个词才算出稿方向对味
+MIN_TOPIC_SCORE = 3          # 硬门槛：白名单至少命中 3 分才算出稿方向对味（不足就少产）
 
 
 def topic_score(repo):
@@ -418,6 +710,17 @@ PROMPT_TMPL = """你在给一个中文公众号写图文草稿，读者是对新
 项目简介（可能是英文原文，仅供你理解，严禁照抄）：{desc}
 主要语言：{lang}
 相关标签：{topics}
+
+【事实白名单】以下内容摘自该项目 README，是你唯一可以引用的事实来源：
+<<<
+{facts}
+>>>
+
+防瞎编硬规则（违反即作废重写）：
+- 只能用上面事实白名单里出现过的东西。跑分数字、和别的工具的对比结论、收费/商业化/融资、用户量、团队背景，
+  只要白名单里没出现，一个字都不许写，也不许用“据说/一般/通常”绕着编。
+- 白名单里没有的功能不要提；平台支持只写白名单明确写的平台。
+- 白名单里有“已知限制/注意事项”的，至少用一句话讲清这个代价，别只讲好处。
 
 本篇指定写法：{style_key}
 {angle}
@@ -827,6 +1130,7 @@ def make_draft(repo, index, banned=""):
         desc=repo["description"],
         lang=repo["language"],
         topics="、".join(repo["topics"]) or "无",
+        facts=(repo.get("readme_facts") or "（无可用事实，禁止扩写任何细节）"),
         style_key=style["key"],
         angle=style["angle"],
         opening=style["opening"],
@@ -949,56 +1253,85 @@ def main():
                    if isinstance(r, dict)}
     log("history 里已有 %d 个用过的项目" % len(used_before))
 
-    # 1) 逐级放宽窗口收集候选
-    candidates, seen, window_used = [], set(), None
-    for days in WINDOWS:
-        for repo in search_repos(days):
-            key = repo["full_name"]
-            if key in seen or key in used_before:
-                continue
-            seen.add(key)
-            candidates.append(repo)
-        log("累计候选 %d 个（窗口 %d 天）" % (len(candidates), days))
-        if len(candidates) >= TOP_N * 5:
-            window_used = days
-            break
-    if window_used is None:
-        window_used = WINDOWS[-1]
+    # 1) 第一顺位：HelloGitHub 榜单（先稳）；去重+黑名单后不足 TOP_N 才走 GitHub 搜索兜底（后广）
+    used_keys = {norm_key(x) for x in used_before}
+    candidates = hg_candidates(used_keys)
+    hg_count = len(candidates)
+    git_fallback_used, window_used = False, "HelloGitHub"
+    if hg_count < TOP_N:
+        log("HelloGitHub 有效候选 %d 个 < 目标 %d 篇 -> 触发 GitHub 搜索兜底（补不满就少产，不凑数）"
+            % (hg_count, TOP_N))
+        git_fallback_used = True
+        seen = {norm_key(r["full_name"]) for r in candidates}
+        for days in WINDOWS:
+            for repo in search_repos(days):
+                key = norm_key(repo["full_name"])
+                if key in seen or key in used_before or key in used_keys:
+                    continue
+                seen.add(key)
+                repo["source"] = "github-search"
+                candidates.append(repo)
+            log("兜底累计候选 %d 个（窗口 %d 天）" % (len(candidates), days))
+            if len(candidates) >= TOP_N * 5:
+                window_used = days
+                break
+        if window_used is None:
+            window_used = WINDOWS[-1]
+    log("GitHub 兜底：%s（榜单候选 %d 个，兜底后合计 %d 个）"
+        % ("已触发" if git_fallback_used else "未触发", hg_count, len(candidates)))
 
     # 白名单打分排序：分数高的先用，同分看 star
     candidates.sort(key=lambda r: (-int(r.get("topic_score") or 0), -int(r.get("stars") or 0)))
     strong = [r for r in candidates if int(r.get("topic_score") or 0) >= MIN_TOPIC_SCORE]
-    if len(strong) >= TOP_N:
-        candidates = strong
-    log("实际使用窗口：%s 天，候选池 %d 个（对味 %d 个）"
-        % (window_used, len(candidates), len(strong)))
+    # 硬门槛：只从"对味"项目里出稿；不足 TOP_N 就少产，绝不拿低分项目凑数
+    candidates = strong
+    log("实际使用窗口：%s 天，对味候选（≥%d 分）%d 个，本期目标 %d 篇（不足则少产，不凑数）"
+        % (window_used, MIN_TOPIC_SCORE, len(candidates), TOP_N))
+    if not candidates:
+        log("对味项目为 0，本期不凑数：不生成任何草稿，也不产出空 ZIP")
+        return 1
     for r in candidates[:6]:
         log("  候选分 %d / %d star：%s" % (r.get("topic_score", 0), r["stars"], r["full_name"]))
 
     # 2) 逐个尝试：要有图 + 能写出稿
     drafts, failed_llm = [], 0
+    batch_has_gif = False       # 本批是否真的落了 GIF（GIF 上传链路未实测，需人工看草稿箱）
     banned_heads = []          # 同批已用过的开头，后面几篇必须回避
     for repo in candidates:
         if len(drafts) >= TOP_N or failed_llm >= MAX_FAILED_LLM:
             break
 
-        log("--- 处理 %s（%d star）" % (repo["full_name"], repo["stars"]))
+        log("--- 处理 %s（%d star，来源 %s）"
+            % (repo["full_name"], repo["stars"], repo.get("source") or "unknown"))
         readme = fetch_readme(repo["full_name"])
-        urls = pick_image_urls(readme, repo["full_name"], repo["default_branch"])
+        readme_len = len((readme or "").strip())
+        if readme_len < MIN_README_CHARS:
+            log("  README 过短（%d 字符 < %d），判素材不足，跳过" % (readme_len, MIN_README_CHARS))
+            continue
+        facts, facts_len = readme_facts(readme)
+        if facts_len < MIN_FACTS_CHARS:
+            log("  README 可用事实太少（%d 字符 < %d），判素材不足，跳过" % (facts_len, MIN_FACTS_CHARS))
+            continue
+        repo["readme_facts"] = facts
+        log("  事实底座 %d 字符（README 原文 %d 字符）" % (facts_len, readme_len))
+        urls, url_tag = collect_image_urls(repo, readme)
         if not urls:
-            log("  README 没有可用配图，跳过")
             continue
 
         slot = LATEST / ("%02d-%s" % (len(drafts) + 1, safe_slug(repo["full_name"])))
         slot.mkdir(parents=True, exist_ok=True)
-        saved = []
+        saved, saved_tags = [], []
         for i, u in enumerate(urls):
             if len(saved) >= MAX_IMAGES_PER_DRAFT:
                 break
             p = download_image(u, slot / ("image-%02d" % (len(saved) + 1)))
             if p:
                 saved.append(p)
-                log("  配图 %s (%d KB)" % (p.name, p.stat().st_size // 1024))
+                saved_tags.append(url_tag.get(u, "?"))
+                if p.suffix.lower() == ".gif":
+                    batch_has_gif = True
+                log("  配图 %s (%d KB，来源 %s)"
+                    % (p.name, p.stat().st_size // 1024, url_tag.get(u, "?")))
             if saved and i >= 2:      # 前 2 张里拿到 1 张就先出稿，别耗太久
                 break
         if not saved:
@@ -1041,6 +1374,11 @@ def main():
             "language": repo["language"],
             "window_days": window_used,
             "images": [p.name for p in saved],
+            "image_sources": saved_tags,
+            "source": repo.get("source") or "unknown",
+            "hg_item_id": repo.get("hg_item_id") or "",
+            "readme_facts_len": facts_len,
+            "facts_whitelist_only": True,
             "image_layout": layout,
             "image_tip": (
                 "配图不许连续紧挨：按 image_layout 的 after_paragraph 逐个插入"
@@ -1055,6 +1393,8 @@ def main():
         log("  成稿：%s（正文 %d 字）" % (title, len(body)))
 
     # 3) README 说明
+    if drafts and len(drafts) < TOP_N:
+        log("本期只成稿 %d 篇（目标 %d），按规则少产，不用不对味的项目补位" % (len(drafts), TOP_N))
     (LATEST / "README.txt").write_text(
         "本次自动生成 %d 篇公众号草稿，每篇一个文件夹。\n\n"
         "每个文件夹里：\n"
@@ -1067,6 +1407,11 @@ def main():
         "正文里没有任何链接和域名，发布前不需要再清洗。\n" % len(drafts),
         encoding="utf-8",
     )
+
+    # 没有成稿就不打包、不产空 ZIP，明确失败退出
+    if not drafts:
+        log("本期 0 篇成稿（对味项目不足或有图可写的都没过），不凑数、不产空 ZIP")
+        return 1
 
     # 4) 打包（ZIP 内不含 ZIP，避免下载后套娃）
     today = datetime.date.today().isoformat()
@@ -1107,6 +1452,13 @@ def main():
             pass
 
     log("完成：%d/%d 篇" % (len(drafts), TOP_N))
+    # 固定留痕：GIF 与兜底是否触发（GIF 上传链路未实测，需要人工去草稿箱确认动图是否正常）
+    if batch_has_gif:
+        log("本批含 GIF：是（GIF 上传链路未实测，请人工打开公众号草稿箱确认动图是否正常）")
+    else:
+        log("本批含 GIF：否（本批全是静态图；GIF 上传链路仍未实测）")
+    log("GitHub 兜底：%s（第一顺位 HelloGitHub 命中 %d 个有效候选）"
+        % ("已触发" if git_fallback_used else "未触发", hg_count))
     return 0 if drafts else 1
 
 
