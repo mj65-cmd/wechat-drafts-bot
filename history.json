@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-18T16:26:53+00:00",
+  "updated_at": "2026-12-19T05:10:06+00:00",
   "repos": [
     {
       "full_name": "walidboulanouar/freefall",
@@ -37,6 +37,18 @@
     {
       "full_name": "cayden970207/nb3-pixel-character-craft",
       "used_at": "2026-12-18T16:26:53+00:00"
+    },
+    {
+      "full_name": "web-casa/divemakeup",
+      "used_at": "2026-12-19T05:10:06+00:00"
+    },
+    {
+      "full_name": "huizhi-ai/AI-IAM",
+      "used_at": "2026-12-19T05:10:06+00:00"
+    },
+    {
+      "full_name": "Exploit-Garbage/Plumb",
+      "used_at": "2026-12-19T05:10:06+00:00"
     }
   ]
 }
