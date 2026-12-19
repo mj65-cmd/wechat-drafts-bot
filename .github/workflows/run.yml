@@ -56,7 +56,7 @@ jobs:
           name: wechat-drafts
           path: output/latest/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 7
           overwrite: true
 
       - name: 提交 ZIP 与去重记录
