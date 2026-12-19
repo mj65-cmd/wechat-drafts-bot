@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import sys
 import time
 import zipfile
@@ -215,6 +216,52 @@ SKIP_WORDS = re.compile(
     re.I,
 )
 
+# ---- 选题偏好（直接改这两张表就能调方向，别的代码不用动） ----
+# 白名单：命中即加分，权重越大越优先。AI 应用 / 效率工具 / 自动化 / 桌面与浏览器插件 / 可视化 Demo
+TOPIC_WHITELIST = {
+    "ai ": 3, " ai": 3, "llm": 3, "gpt": 3, "agent": 3, "agentic": 3,
+    "人工智能": 3, "大模型": 3, "智能体": 3,
+    "automat": 3, "workflow": 2, "pipeline": 1,
+    "productivity": 3, "efficiency": 3, "效率": 3, "productivit": 3,
+    "copilot": 2, "rag": 2, "mcp": 2, "prompt": 2,
+    "browser extension": 3, "chrome extension": 3, "firefox addon": 3,
+    "vscode extension": 2, "plugin": 2, "插件": 3,
+    "desktop app": 3, "electron": 2, "tauri": 2, "桌面": 3,
+    "visualiz": 2, "visualis": 2, "dashboard": 2, "chart": 1, "可视化": 3,
+    "ui": 1, "gui": 1, "web app": 1, "demo": 2, "演示": 2,
+    "note": 1, "笔记": 2, "ocr": 1, "translat": 2, "翻译": 2,
+    "editor": 1, "search": 1, "搜索": 2, "tts": 1, "tts ": 1, "asr": 1,
+}
+
+# 黑名单：命中任意一个词直接剔除（纯底层 / 硬件 / 开发库 / 固件）
+TOPIC_BLOCK_RE = re.compile(
+    r"(\besp32\b|\besp8266\b|\bstm32\b|\barduino\b|\braspberry pi pico\b|"
+    r"\bkernel\b|\bdriver\b|\bsdk\b|\bfirmware\b|\bbootloader\b|\brtos\b|"
+    r"\bfpga\b|\bverilog\b|\bvhdl\b|\bbsp\b|\bhal\b|\bjtag\b|\buart\b|"
+    r"\bmicrocontroller\b|\bbare[- ]metal\b|\bbootrom\b|\bchip\b|\bpcb\b|"
+    r"固件|驱动|内核|单片机|嵌入式底层)",
+    re.I,
+)
+
+MIN_TOPIC_SCORE = 1          # 白名单至少命中一个词才算出稿方向对味
+
+
+def topic_score(repo):
+    """按白名单给项目打分；黑名单命中直接返回 -1（后面会被剔除）。"""
+    blob = " ".join([
+        repo.get("name") or "",
+        repo.get("description") or "",
+        " ".join(repo.get("topics") or []),
+        repo.get("language") or "",
+    ]).lower()
+    if TOPIC_BLOCK_RE.search(blob):
+        return -1
+    score = 0
+    for kw, w in TOPIC_WHITELIST.items():
+        if kw in blob:
+            score += w
+    return score
+
 
 def search_repos(days):
     since = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
@@ -241,7 +288,7 @@ def search_repos(days):
         if SKIP_WORDS.search(full + " " + desc):
             continue
         topics = it.get("topics") or []
-        out.append({
+        repo = {
             "full_name": full,
             "name": (it.get("name") or full.split("/")[-1]).strip(),
             "description": desc,
@@ -253,8 +300,15 @@ def search_repos(days):
             "created_at": (it.get("created_at") or "")[:10],
             "pushed_at": (it.get("pushed_at") or "")[:10],
             "html_url": (it.get("html_url") or "").strip(),
-        })
+        }
+        sc = topic_score(repo)
+        if sc < 0:
+            log("  剔除底层/硬件类：%s" % full)
+            continue
+        repo["topic_score"] = sc
+        out.append(repo)
     return out
+
 
 
 def fetch_readme(full_name):
@@ -856,6 +910,30 @@ def safe_slug(full_name):
     return s.strip("-")[:48] or "repo"
 
 
+OUT_KEEP_DAYS = 7
+
+
+def cleanup_output(keep_days=OUT_KEEP_DAYS):
+    """删掉 output/ 里超过 7 天的旧文件夹和旧 ZIP；history.json 和 latest 永远不碰。"""
+    if not OUT_ROOT.exists():
+        return
+    cutoff = time.time() - keep_days * 86400
+    keep = {"history.json", "latest"}
+    for p in sorted(OUT_ROOT.iterdir()):
+        if p.name in keep:
+            continue
+        try:
+            if p.stat().st_mtime >= cutoff:
+                continue
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                p.unlink()
+            log("清理过期产物：%s" % p.name)
+        except OSError as e:
+            log("清理失败 %s：%s" % (p.name, e))
+
+
 def main():
     log("开始：TOP_N=%d，窗口=%s" % (TOP_N, WINDOWS))
 
@@ -864,6 +942,7 @@ def main():
             if p.is_file():
                 p.unlink()
     LATEST.mkdir(parents=True, exist_ok=True)
+    cleanup_output()          # 顺手清掉 7 天前的旧文件夹 / 旧 ZIP
 
     history = load_history()
     used_before = {str(r.get("full_name") or "") for r in history.get("repos", [])
@@ -885,7 +964,16 @@ def main():
             break
     if window_used is None:
         window_used = WINDOWS[-1]
-    log("实际使用窗口：%s 天，候选池 %d 个" % (window_used, len(candidates)))
+
+    # 白名单打分排序：分数高的先用，同分看 star
+    candidates.sort(key=lambda r: (-int(r.get("topic_score") or 0), -int(r.get("stars") or 0)))
+    strong = [r for r in candidates if int(r.get("topic_score") or 0) >= MIN_TOPIC_SCORE]
+    if len(strong) >= TOP_N:
+        candidates = strong
+    log("实际使用窗口：%s 天，候选池 %d 个（对味 %d 个）"
+        % (window_used, len(candidates), len(strong)))
+    for r in candidates[:6]:
+        log("  候选分 %d / %d star：%s" % (r.get("topic_score", 0), r["stars"], r["full_name"]))
 
     # 2) 逐个尝试：要有图 + 能写出稿
     drafts, failed_llm = [], 0
@@ -996,6 +1084,7 @@ def main():
         log("打包失败：%s" % e)
 
     # 5) 去重记录
+    cleanup_output()          # 打包后再清一次，老 ZIP 一起收拾
     if drafts:
         try:
             save_history(history, drafts)
