@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-19T06:50:42+00:00",
+  "updated_at": "2026-12-22T07:23:39+00:00",
   "repos": [
     {
       "full_name": "walidboulanouar/freefall",
@@ -73,6 +73,18 @@
     {
       "full_name": "phone-harness/phone-harness",
       "used_at": "2026-12-19T06:50:42+00:00"
+    },
+    {
+      "full_name": "baidu-baige/LoongSage",
+      "used_at": "2026-12-22T07:23:39+00:00"
+    },
+    {
+      "full_name": "google-research/harness2",
+      "used_at": "2026-12-22T07:23:39+00:00"
+    },
+    {
+      "full_name": "pbakaus/impeccable",
+      "used_at": "2026-12-22T07:23:39+00:00"
     }
   ]
 }
